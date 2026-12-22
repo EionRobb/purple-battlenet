@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Wire field definitions based on GloriousEggroll/openbnet's social crate.
+package bnet.social;
+import "bnet/entity.proto";
+import "bnet/presence_types.proto";
+import "bnet/attribute.proto";
+
+message Friend { optional uint64 account = 1; optional uint32 level = 2; optional string battle_tag = 3; optional string full_name = 4; }
+message FriendOptions { optional bool include_names = 1; }
+message FriendsRequest { optional FriendOptions options = 1; optional uint64 continuation = 2; }
+message FriendsResponse { repeated Friend friends = 1; optional uint64 continuation = 2; }
+message FriendsNotification { repeated Friend friends = 2; }
+message GameAccount { optional uint64 id = 1; optional uint32 program = 2; optional uint32 region = 3; }
+message CreateSession { optional GameAccount game_account = 1; }
+message SessionEnded { optional uint32 status = 1; }
+message SendOptions { optional string text = 1; }
+message SendWhisper { optional uint64 peer = 1; optional SendOptions options = 2; }
+message Typing { optional uint64 peer = 1; optional uint32 indicator = 2; }
+message MessageId { optional uint64 epoch = 1; optional uint64 position = 2; }
+message Whisper { optional MessageId id = 1; optional uint64 sender = 2; optional uint64 receiver = 3; optional uint32 program = 4; optional string text = 5; }
+message WhisperNotification { optional uint64 subscriber = 1; optional Whisper whisper = 2; optional string battle_tag = 3; }
+message TypingNotification { optional uint64 subscriber = 1; optional uint64 peer = 2; optional uint32 indicator = 3; }
+message BatchSubscribe { repeated bnet.protocol.EntityId entity = 2; optional uint64 object_id = 5; }
+// CLEAR operations legitimately omit the value. Keep the legacy shared
+// presence schema unchanged: its callers assume a value is always present.
+message PresenceField {
+    required bnet.protocol.presence.FieldKey key = 1;
+    optional bnet.protocol.attribute.Variant value = 2;
+}
+message PresenceOperation {
+    required PresenceField field = 1;
+    optional bnet.protocol.presence.FieldOperation.OperationType operation = 2 [default = SET];
+}
+message PresenceState {
+    optional bnet.protocol.EntityId entity_id = 1;
+    repeated PresenceOperation field_operation = 2;
+}
+message PresenceNotification { repeated PresenceState state = 2; }
+message FriendTarget { optional string email = 11; optional string battle_tag = 12; }
+message InvitationOptions { optional uint32 level = 1; }
+message SendInvitation { optional FriendTarget target = 1; optional InvitationOptions options = 2; }
+message AccountRequest { optional uint64 account = 1; }
+message RemovedFriend { optional uint64 account = 1; }
+message FriendsRemoved { repeated RemovedFriend friends = 2; }

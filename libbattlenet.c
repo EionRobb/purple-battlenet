@@ -4,6 +4,8 @@
 #include <glib.h>
 #include <purple.h>
 
+#include "bnet-websocket.h"
+
 #if PURPLE_VERSION_CHECK(3, 0, 0)
 #include <http.h>
 #endif
@@ -17,6 +19,7 @@
 #include <errno.h>
 
 #include "bnet/rpc.pb-c.h"
+#include "bnet/social_v2.pb-c.h"
 #include "bnet/connection_service.pb-c.h"
 #include "bnet/authentication_service.pb-c.h"
 #include "bnet/challenge_service.pb-c.h"
@@ -28,7 +31,7 @@
 #include "bnet/resource_service.pb-c.h"
 
 #define BATTLENET_PLUGIN_ID "prpl-eionrobb-battlenet"
-#define BATTLENET_PLUGIN_WEBSITE "https://bitbucket.org/EionRobb/purple-battlenet/overview"
+#define BATTLENET_PLUGIN_WEBSITE "https://github.com/EionRobb/purple-battlenet"
 
 
 #if !PURPLE_VERSION_CHECK(3, 0, 0)
@@ -80,16 +83,15 @@
 typedef struct {
 	PurpleAccount *account;
 	PurpleConnection *pc;
-	PurpleSslConnection *socket;
+	BnWebSocket *socket;
+	guint keep_alive;
+	gboolean whispers_ready;
+	guint friends_pages;
+	GHashTable *online_games;
 	guint login_attempt;
 	
-	guchar *frame_header;
-	gsize frame_header_len;
-	gsize frame_header_len_progress;
 	guchar *frame_body;
 	gsize frame_body_len;
-	gsize frame_body_len_progress;
-	Bnet__Protocol__Header *last_header;
 	
 	GHashTable *token_callbacks;
 	GHashTable *imported_services;
@@ -105,7 +107,6 @@ typedef struct {
 	guint32 resources_service_id;
 	
 	guint next_token;
-	guint next_object_id;
 	Bnet__Protocol__EntityId *account_entity;
 	
 	GHashTable *entity_id_to_battle_tag;
@@ -309,169 +310,113 @@ bn_get_service_method(BattleNetAccount *bna, guint service_id, guint method_id, 
 static void bn_send_request(BattleNetAccount *bna, guint service_id, guint method_id, ProtobufCMessage *body, BattleNetCallback callback, const ProtobufCMessageDescriptor *response_type, gpointer user_data);
 
 static void
-bn_socket_got_data(gpointer userdata, PurpleSslConnection *conn, PurpleInputCondition cond)
+bn_socket_got_data(const guint8 *data, gsize length, gpointer userdata)
 {
-	BattleNetAccount *bna = userdata;
-	int read_len = 0;
-	gboolean done_some_reads = FALSE;
-	guchar header_len_buf[2];
-	
-	while(bna->frame_header || bna->frame_body || (read_len = purple_ssl_read(conn, header_len_buf, 2)) == 2) {
-		if (!bna->frame_header) {
-			bna->frame_header_len = (header_len_buf[0] << 8) + header_len_buf[1];
-			bna->frame_header = g_new0(guchar, bna->frame_header_len);
-			bna->frame_header_len_progress = 0;
+    BattleNetAccount *bna = userdata;
+    gsize header_length;
+    Bnet__Protocol__Header *proto_header;
+
+    if (length < 2 || length > (1 << 20))
+        goto invalid;
+    header_length = ((guint)data[0] << 8) | data[1];
+    if (header_length > length - 2)
+        goto invalid;
+    proto_header = bnet__protocol__header__unpack(NULL, header_length, data + 2);
+    if (proto_header == NULL)
+        goto invalid;
+    if (proto_header->size != length - 2 - header_length) {
+        bnet__protocol__header__free_unpacked(proto_header, NULL);
+        goto invalid;
+    }
+    bna->frame_body_len = proto_header->size;
+    bna->frame_body = (guchar *)data + 2 + header_length;
+	if (proto_header->service_id == 254) {
+		// This is a response to a request from us
+		if (proto_header->status) {
+			gchar *error = g_strdup_printf(_("Battle.net refused RPC request (status %u)"), proto_header->status);
+                        g_hash_table_remove(bna->token_callbacks, GUINT_TO_POINTER(proto_header->token));
+                        if (purple_connection_get_state(bna->pc) == PURPLE_CONNECTION_CONNECTED)
+                            purple_notify_error(bna->pc, _("Battle.net request failed"), error, NULL);
+                        else purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, error);
+                        g_free(error);
+		} else {
+			BattleNetCallbackWrapper *callback_wrapper = g_hash_table_lookup(bna->token_callbacks, GINT_TO_POINTER(proto_header->token));
+			ProtobufCMessageDescriptor *body_desc;
 			
-			bna->frame_body = NULL;
-			bna->frame_body_len = 0;
-			bna->frame_body_len_progress = 0;
-		}
+			purple_debug_info("battlenet", "Callback for token %u\n", proto_header->token);
+			if (callback_wrapper && callback_wrapper->callback) {
+				ProtobufCMessage *proto_body = NULL;
 		
-		if (!bna->frame_body) {
-			while (bna->frame_header_len_progress < bna->frame_header_len) {
-				read_len = purple_ssl_read(conn, bna->frame_header + bna->frame_header_len_progress, bna->frame_header_len - bna->frame_header_len_progress);
-				if (read_len > 0) {
-					bna->frame_header_len_progress += read_len;
-				} else {
-					break;
+				body_desc = callback_wrapper->response_descriptor;
+				if (body_desc != NULL) {
+					proto_body = protobuf_c_message_unpack(body_desc, NULL, bna->frame_body_len, bna->frame_body);
+				}
+				if (body_desc != NULL && proto_body == NULL) {
+                                bnet__protocol__header__free_unpacked(proto_header, NULL);
+                                bna->frame_body = NULL;
+                                purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, "Invalid RPC response");
+                                return;
+                            }
+                            callback_wrapper->callback(bna, proto_body, callback_wrapper->user_data);
+
+				g_hash_table_remove(bna->token_callbacks, GINT_TO_POINTER(proto_header->token));
+				if (body_desc != NULL && proto_body != NULL) {
+					protobuf_c_message_free_unpacked(proto_body, NULL);
 				}
 			}
-			done_some_reads = TRUE;
+		}
+	} else {
+		// Server requesting info from us
+		BattleNetServiceMethod service_method;
+		ProtobufCMessage *response, *request;
+		ProtobufCMessageDescriptor descriptor;
 		
-			if (bna->frame_header_len_progress == bna->frame_header_len) {
-				
-				Bnet__Protocol__Header *proto_header = bnet__protocol__header__unpack(NULL, bna->frame_header_len, bna->frame_header);
-				bna->frame_body_len = proto_header->size;
-				bna->frame_body = g_new0(guchar, MAX(bna->frame_body_len, 1));
-				bna->frame_body_len_progress = 0;
-				
-				if (bna->last_header) {
-					bnet__protocol__header__free_unpacked(bna->last_header, NULL);
-				}
-				bna->last_header = proto_header;
-				
-				if (G_UNLIKELY(bna->socket == NULL)) {
-					return;
-				}
-			} else {
+		purple_debug_info("battlenet", "Request %u.%u\n", proto_header->service_hash, proto_header->method_id);
+		service_method = bn_get_service_method(bna, proto_header->service_hash, proto_header->method_id & 0x3fffffff, &descriptor);
+		if (service_method != NULL) {
+			request = protobuf_c_message_unpack(&descriptor, NULL, bna->frame_body_len, bna->frame_body);
+			if (request == NULL) {
+                            bnet__protocol__header__free_unpacked(proto_header, NULL);
+                            bna->frame_body = NULL;
+				purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, "Invalid RPC payload");
 				return;
 			}
-		}
+			response = service_method(bna, request);
 		
-		if (bna->frame_body) {
-			while (bna->frame_body_len_progress < bna->frame_body_len) {
-				read_len = purple_ssl_read(conn, bna->frame_body + bna->frame_body_len_progress, bna->frame_body_len - bna->frame_body_len_progress);
-				if (read_len > 0) {
-					bna->frame_body_len_progress += read_len;
-				} else {
-					break;
-				}
+			if (response != NULL) {
+				bn_send_request(bna, 254, proto_header->token, response, NULL, NULL, NULL);
+				protobuf_c_message_free_unpacked(response, NULL); //TODO this is probably the wrong _free() function?
 			}
-			done_some_reads = TRUE;
 			
-			
-			if (bna->frame_body_len_progress == bna->frame_body_len) {
-				
-				Bnet__Protocol__Header *proto_header = bna->last_header;
-				
-				if (proto_header->service_id == 254) {
-					// This is a response to a request from us
-					if (proto_header->status) {
-						purple_debug_error("battlenet", "Response error %u for token %u\n", proto_header->status, proto_header->token);
-					} else {
-						BattleNetCallbackWrapper *callback_wrapper = g_hash_table_lookup(bna->token_callbacks, GINT_TO_POINTER(proto_header->token));
-						ProtobufCMessageDescriptor *body_desc;
-						
-						purple_debug_info("battlenet", "Callback for token %u\n", proto_header->token);
-						if (callback_wrapper && callback_wrapper->callback) {
-							ProtobufCMessage *proto_body = NULL;
-							
-							body_desc = callback_wrapper->response_descriptor;
-							if (body_desc != NULL) {
-								proto_body = protobuf_c_message_unpack(body_desc, NULL, bna->frame_body_len, bna->frame_body);
-							}
-							callback_wrapper->callback(bna, proto_body, callback_wrapper->user_data);
-							
-							g_hash_table_remove(bna->token_callbacks, GINT_TO_POINTER(proto_header->token));
-							if (body_desc != NULL && proto_body != NULL) {
-								protobuf_c_message_free_unpacked(proto_body, NULL);
-							}
-						}
-					}
-				} else {
-					// Server requesting info from us
-					BattleNetServiceMethod service_method;
-					ProtobufCMessage *response, *request;
-					ProtobufCMessageDescriptor descriptor;
-					
-					purple_debug_info("battlenet", "Request %u.%u\n", proto_header->service_id, proto_header->method_id);
-					service_method = bn_get_service_method(bna, proto_header->service_id, proto_header->method_id, &descriptor);
-					if (service_method != NULL) {
-						request = protobuf_c_message_unpack(&descriptor, NULL, bna->frame_body_len, bna->frame_body);
-						response = service_method(bna, request);
-						
-						if (response != NULL) {
-							bn_send_request(bna, 254, proto_header->token, response, NULL, NULL, NULL);
-							protobuf_c_message_free_unpacked(response, NULL); //TODO this is probably the wrong _free() function?
-						}
-						
-						protobuf_c_message_free_unpacked(request, NULL);
-					} else {
-						BattleNetService *service = g_hash_table_lookup(bna->exported_services, GINT_TO_POINTER(proto_header->service_id));
-						if (service != NULL) {
-							purple_debug_error("battlenet", "Unknown method %u for service %s requested\n", proto_header->method_id, service->name);
-						} else {
-							purple_debug_error("battlenet", "Unknown service requested\n");
-						}
-					}
-				}
-				
-				//gboolean success = rc_process_frame(ya, bna->frame);
-				g_free(bna->frame_header); bna->frame_header = NULL;
-				g_free(bna->frame_body); bna->frame_body = NULL;
-				bna->frame_header_len = 0;
-				bna->frame_body_len = 0;
+			protobuf_c_message_free_unpacked(request, NULL);
+		} else {
+			BattleNetService *service = g_hash_table_lookup(bna->exported_services, GUINT_TO_POINTER(proto_header->service_hash));
+			if (service != NULL) {
+				purple_debug_error("battlenet", "Unknown method %u for service %s requested\n", proto_header->method_id, service->name);
+			} else {
+				purple_debug_error("battlenet", "Unknown service requested\n");
 			}
 		}
 	}
 
-	if (done_some_reads == FALSE && read_len <= 0) {
-		if (read_len < 0 && errno == EAGAIN) {
-			return;
-		}
-
-		purple_debug_error("battlenet", "got errno %d, read_len %d from socket\n", errno, read_len);
-
-		// if (bna->frames_since_reconnect < 2) {
-			purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, "Lost connection to server");
-		// } else {
-			// // Try reconnect
-			// rc_start_socket(ya);
-		// }
-	}
+    bna->frame_body = NULL;
+    bnet__protocol__header__free_unpacked(proto_header, NULL);
+    return;
+invalid:
+    purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
+        _("Invalid Battle.net RPC message"));
 }
 
 static guint
 bn_next_token(BattleNetAccount *bna)
 {
-	guint next_token = bna->next_token;
+	guint next_token;
+	do { next_token = bna->next_token++; }
+	while (g_hash_table_lookup(bna->token_callbacks, GUINT_TO_POINTER(next_token)) != NULL);
 	
-	bna->next_token += 1;
-	bna->next_token = bna->next_token % 512;
 	
 	return next_token;
 }
-
-static guint
-bn_next_object_id(BattleNetAccount *bna)
-{
-	guint next_object_id = bna->next_object_id + 1;
-	
-	bna->next_object_id += 1;
-	
-	return next_object_id;
-}
-
 
 static PurpleGroup *
 bn_get_buddy_group()
@@ -487,20 +432,6 @@ bn_get_buddy_group()
     return bn_group;
 }
 
-typedef struct {
-	ProtobufCBuffer base;
-	PurpleSslConnection *socket;
-} ProtoBufferAppendToPurpleSSL;
-
-static void
-purple_buffer_ssl_append(ProtobufCBuffer *buffer, size_t len, const guint8 *data)
-{
-	ProtoBufferAppendToPurpleSSL *purple_buffer = (ProtoBufferAppendToPurpleSSL *) buffer;
-	
-	//TODO do we need to check the return?
-	purple_ssl_write(purple_buffer->socket, data, len);
-}
-
 static void
 bn_send_request(BattleNetAccount *bna, guint service_id, guint method_id, ProtobufCMessage *body, BattleNetCallback callback, const ProtobufCMessageDescriptor *response_type, gpointer user_data)
 {
@@ -509,9 +440,13 @@ bn_send_request(BattleNetAccount *bna, guint service_id, guint method_id, Protob
 	size_t body_len;
 	guint16 be_len;
 	guchar header_size_out[2];
-	ProtoBufferAppendToPurpleSSL purple_buffer;
+	guint8 *frame;
 	
-	header.service_id = service_id;
+	header.service_id = service_id == 254 ? 254 : 0;
+	if (service_id != 254) {
+		header.has_service_hash = TRUE;
+		header.service_hash = service_id;
+	}
 	
 	if (service_id != 254) {
 		header.has_method_id = TRUE;
@@ -544,13 +479,14 @@ bn_send_request(BattleNetAccount *bna, guint service_id, guint method_id, Protob
 	be_len = GUINT16_TO_BE(header_len);
 	memmove(header_size_out, &be_len, 2);
 	
-	purple_ssl_write(bna->socket, header_size_out, 2);
-	
-	purple_buffer.socket = bna->socket;
-	purple_buffer.base.append = purple_buffer_ssl_append;
-	
-	protobuf_c_message_pack_to_buffer((ProtobufCMessage *) &header, (ProtobufCBuffer *) &purple_buffer);
-	protobuf_c_message_pack_to_buffer(body, (ProtobufCBuffer *) &purple_buffer);
+    frame = g_malloc(2 + header_len + body_len);
+    memcpy(frame, header_size_out, 2);
+    protobuf_c_message_pack((ProtobufCMessage *)&header, frame + 2);
+    protobuf_c_message_pack(body, frame + 2 + header_len);
+    if (!bn_websocket_send(bna->socket, frame, 2 + header_len + body_len))
+        purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR,
+            _("Could not send Battle.net WebSocket message"));
+    g_free(frame);
 }
 
 #include <string.h>
@@ -576,110 +512,67 @@ void bn_authentication_logon(BattleNetAccount *bna);
 static void
 bn_on_connect(BattleNetAccount *bna, ProtobufCMessage *body, gpointer user_data)
 {
-	Bnet__Protocol__Connection__ConnectResponse *response = (Bnet__Protocol__Connection__ConnectResponse *) body;
-	guint i;
-	GList *list;
+    bn_authentication_logon(bna);
+}
 	
-	for (i = 0, list = bna->services_to_import; i < response->bind_response->n_imported_service_id && list; i++, list = list->next) {
-		BattleNetService *service = (BattleNetService *) list->data;
-		guint32 service_id = response->bind_response->imported_service_id[i];
-		
-		purple_debug_info("battlenet", "got service id %d for service %s\n", service_id, service->name);
-		
-		service->id = service_id;
-		g_hash_table_insert(bna->imported_services, GINT_TO_POINTER(service_id), service);
-		
-		// TODO make a hash table for name => service
-		if (purple_strequal(service->name, "bnet.protocol.authentication.AuthenticationServer")) {
-			bna->auth_service_id = service_id;
-		} else if (purple_strequal(service->name, "bnet.protocol.presence.PresenceService")) {
-			bna->presence_service_id = service_id;
-		} else if (purple_strequal(service->name, "bnet.protocol.friends.FriendsService")) {
-			bna->friends_service_id = service_id;
-		} else if (purple_strequal(service->name, "bnet.protocol.notification.NotificationService")) {
-			bna->notify_service_id = service_id;
-		} else if (purple_strequal(service->name, "bnet.protocol.channel_invitation.ChannelInvitationService")) {
-			bna->channel_invitation_service_id = service_id;
-		} else if (purple_strequal(service->name, "bnet.protocol.resources.Resources")) {
-			bna->resources_service_id = service_id;
-		}
-	}
-	
-	bn_authentication_logon(bna);
+static gboolean
+bn_keep_alive(gpointer userdata)
+{
+    BattleNetAccount *bna = userdata;
+    Bnet__Protocol__NoData request = BNET__PROTOCOL__NO_DATA__INIT;
+    bn_send_request(bna, 0x65446991, 5, (ProtobufCMessage *)&request, NULL, NULL, NULL);
+    return TRUE;
 }
 
 static void
-bn_socket_connected(gpointer userdata, PurpleSslConnection *conn, PurpleInputCondition cond)
+bn_socket_failed(const gchar *message, gpointer userdata)
 {
-	BattleNetAccount *bna = userdata;
-	Bnet__Protocol__Connection__ConnectRequest request = BNET__PROTOCOL__CONNECTION__CONNECT_REQUEST__INIT;
-	Bnet__Protocol__Connection__BindRequest bind_request = BNET__PROTOCOL__CONNECTION__BIND_REQUEST__INIT;
-	guint i;
-	GList *list;
-	
-	purple_ssl_input_add(bna->socket, bn_socket_got_data, bna);
-	
-	request.bind_request = &bind_request;
-	
-	
-	// size_t n_imported_service_hash;
-	// uint32_t *imported_service_hash;
-	bind_request.n_imported_service_hash = g_list_length(bna->services_to_import);
-	bind_request.imported_service_hash = g_new0(guint32, bind_request.n_imported_service_hash);
-	
-	for(i = 0, list = bna->services_to_import; list; i++, list = list->next) {
-		BattleNetService *service = (BattleNetService *) list->data;
-		
-		bind_request.imported_service_hash[i] = bn_fnv1a_32_hash(service->name);
-	}
-	
-	// size_t n_exported_service;
-	// Bnet__Protocol__Connection__BoundService **exported_service;
-	bind_request.n_exported_service = g_list_length(bna->services_to_export);
-	bind_request.exported_service = g_new0(Bnet__Protocol__Connection__BoundService *, bind_request.n_exported_service);
-	
-	for(i = 0, list = bna->services_to_export; list; i++, list = list->next) {
-		BattleNetService *service = (BattleNetService *) list->data;
-		Bnet__Protocol__Connection__BoundService *bound_service = g_new0(Bnet__Protocol__Connection__BoundService, 1);
-		
-		bnet__protocol__connection__bound_service__init(bound_service);
-		bound_service->id = service->id = i + 1;
-		bound_service->hash = bn_fnv1a_32_hash(service->name);
-		
-		bind_request.exported_service[i] = bound_service;
-		g_hash_table_insert(bna->exported_services, GINT_TO_POINTER(service->id), service);
-	}
-	
-	//Invoke a RPC call to ConnectionService.connect (service_id=0, method_id=1 ) and provide a list of services exported by the client
-	bn_send_request(bna, 0, 1, (ProtobufCMessage *) &request, bn_on_connect, &bnet__protocol__connection__connect_response__descriptor, NULL);
-	
-	g_free(bind_request.imported_service_hash);
+    BattleNetAccount *bna = userdata;
+    if (bna->keep_alive) {
+        purple_timeout_remove(bna->keep_alive);
+        bna->keep_alive = 0;
+    }
+    purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, message);
 }
 
 static void
-bn_socket_failed(PurpleSslConnection *conn, PurpleSslErrorType errortype, gpointer userdata)
+bn_socket_connected(gpointer userdata)
 {
-	BattleNetAccount *bna = userdata;
-	
-	bna->socket = NULL;
-	
-	purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, NULL);
+    BattleNetAccount *bna = userdata;
+    Bnet__Protocol__Connection__ConnectRequest request = BNET__PROTOCOL__CONNECTION__CONNECT_REQUEST__INIT;
+    request.has_use_bindless_rpc = TRUE;
+    request.use_bindless_rpc = TRUE;
+    bn_send_request(bna, 0x65446991, 1, (ProtobufCMessage *)&request,
+        bn_on_connect, &bnet__protocol__connection__connect_response__descriptor, NULL);
+    bna->keep_alive = purple_timeout_add_seconds(21, bn_keep_alive, bna);
 }
 
 static void
 bn_connect(BattleNetAccount *bna)
 {
-	const gchar *connect_server;
-	
-	//Reset all the old stuff
-	if (bna->socket != NULL) {
-		purple_ssl_close(bna->socket);
-	}
-	
-	connect_server = purple_account_get_string(bna->account, "connect_server", "us.actual.battle.net");
-	bna->socket = purple_ssl_connect(bna->account, connect_server, 1119, bn_socket_connected, bn_socket_failed, bna);
+    GList *list;
+    const gchar *host = purple_account_get_string(bna->account, "connect_server", "us.actual.battle.net");
+    for (list = bna->services_to_import; list; list = list->next) {
+        BattleNetService *service = list->data;
+        service->id = bn_fnv1a_32_hash(service->name);
+        g_hash_table_insert(bna->imported_services, GUINT_TO_POINTER(service->id), service);
+    }
+    for (list = bna->services_to_export; list; list = list->next) {
+        BattleNetService *service = list->data;
+        service->id = bn_fnv1a_32_hash(service->name);
+        g_hash_table_insert(bna->exported_services, GUINT_TO_POINTER(service->id), service);
+    }
+    bna->auth_service_id = bn_fnv1a_32_hash("bnet.protocol.authentication.AuthenticationServer");
+    bna->presence_service_id = bn_fnv1a_32_hash("bnet.protocol.presence.PresenceService");
+    bna->friends_service_id = bn_fnv1a_32_hash("bnet.protocol.friends.FriendsService");
+    bna->notify_service_id = bn_fnv1a_32_hash("bnet.protocol.notification.NotificationService");
+    bna->channel_invitation_service_id = bn_fnv1a_32_hash("bnet.protocol.channel_invitation.ChannelInvitationService");
+    bna->resources_service_id = bn_fnv1a_32_hash("bnet.protocol.resources.Resources");
+    bna->socket = bn_websocket_connect(bna->account, host,
+        bn_socket_connected, bn_socket_got_data, bn_socket_failed, bna);
+    if (!bna->socket)
+        bn_socket_failed(_("Could not start Battle.net TLS connection"), bna);
 }
-
 
 void
 bn_authentication_logon(BattleNetAccount *bna)
@@ -687,20 +580,20 @@ bn_authentication_logon(BattleNetAccount *bna)
 	Bnet__Protocol__Authentication__LogonRequest request = BNET__PROTOCOL__AUTHENTICATION__LOGON_REQUEST__INIT;
 	
 	request.program = "App";
-	request.platform = "Win"; //TODO?
+	request.platform = "Wn64"; //TODO?
 	request.locale = "enUS"; //TODO?
-	request.version = "8839";
+	request.version = "purple-battlenet " BATTLENET_PLUGIN_VERSION;
 	request.has_application_version = TRUE;
 	request.application_version = 1;
 	request.has_public_computer = TRUE;
 	request.public_computer = FALSE;
-	request.has_disconnect_on_cookie_fail = TRUE;
+	request.has_disconnect_on_cookie_fail = FALSE;
 	request.disconnect_on_cookie_fail = FALSE;
 	request.has_allow_logon_queue_notifications = TRUE;
 	request.allow_logon_queue_notifications = TRUE;
-	request.has_web_client_verification = TRUE;
+	request.has_web_client_verification = FALSE;
 	request.web_client_verification = TRUE;
-	request.user_agent = "Battle.net/1.8.2.8839 (PC;Intel_R_Core_TM_i7_2600K_CPU_3.40GHz_16352_MB_;Desktop;c05571db8b3f670d74b2238da294daef0e278166;26424;AMD_Radeon_HD_6800_Series;ATI;4098;Direct3D_9.0c_aticfx32.dll_8.17.10.1404_;1011;30;Full;Windows_7_Service_Pack_1_6.1.7601_64bit;8;Intel_R_Core_TM_i7_2600K_CPU_3.40GHz;4;True;False;False;False;True;False;False;True;True;True;False;1;False;16352;True;True;True;False;1920;1080;96;Desktop;True) Battle.net/CSharp";
+	request.user_agent = "purple-battlenet/" BATTLENET_PLUGIN_VERSION;
 	
 	// response is sent via RPC to bn_authentication_logon_result
 	bn_send_request(bna, bna->auth_service_id, 1, (ProtobufCMessage *) &request, NULL, NULL, NULL);
@@ -710,16 +603,13 @@ bn_authentication_logon(BattleNetAccount *bna)
 static void
 bn_presence_subscribe(BattleNetAccount *bna, Bnet__Protocol__EntityId *entity)
 {
-	Bnet__Protocol__Presence__SubscribeRequest request = BNET__PROTOCOL__PRESENCE__SUBSCRIBE_REQUEST__INIT;
-	
-	if (entity == NULL) {
-		return;
-	}
-	
-	request.entity_id = entity;
-	request.object_id = bn_next_object_id(bna);
-	
-	bn_send_request(bna, bna->presence_service_id, 1, (ProtobufCMessage *) &request, NULL, NULL, NULL);
+    Bnet__Social__BatchSubscribe request = BNET__SOCIAL__BATCH_SUBSCRIBE__INIT;
+    if (!entity) return;
+    request.n_entity = 1;
+    request.entity = &entity;
+    request.has_object_id = TRUE;
+    request.object_id = 1;
+    bn_send_request(bna, bna->presence_service_id, 8, (ProtobufCMessage *)&request, NULL, NULL, NULL);
 }
 
 typedef struct {
@@ -739,73 +629,200 @@ const gchar *response,
 #endif
 gpointer data);
 
+static void bn_v2_get_friends(BattleNetAccount *bna, guint64 continuation);
+
 static void
-bn_friends_subscribe_result(BattleNetAccount *bna, ProtobufCMessage *body, gpointer user_data)
+bn_v2_friend(BattleNetAccount *bna, Bnet__Social__Friend *friend)
 {
-	Bnet__Protocol__Friends__SubscribeToFriendsResponse *response = (Bnet__Protocol__Friends__SubscribeToFriendsResponse *) body;
-	guint i;
-	
-	if (body == NULL) {
-		purple_debug_error("battlenet", "Friends subscription failed\n");
-		return;
-	}
-	
-	for (i = 0; i < response->n_friends; i++) {
-		Bnet__Protocol__Friends__Friend *friend = response->friends[i];
-		
-		bn_presence_subscribe(bna, friend->id);
-		//purple_debug_info("battlenet", "This friend has high %" G_GUINT64_FORMAT " and low %" G_GUINT64_FORMAT "\n", friend->id->high, friend->id->low);
-		
-		if (friend->battle_tag != NULL) {
-			bn_add_buddy_internal(bna, friend->id, friend->battle_tag, NULL);
-		}
-	}
-	
-	for (i = 0; i < response->n_received_invitations; i++) {
-		Bnet__Protocol__Friends__ReceivedInvitation *invitation = response->received_invitations[i];
-		BattleNetInviteResponseStore *store = g_new0(BattleNetInviteResponseStore, 1);
-		
-		store->bna = bna;
-		store->invite_id = invitation->id;
-				
-		purple_account_request_authorization(bna->account, invitation->inviter_name, NULL, NULL, invitation->invitation_message, FALSE, bn_friends_auth_accept, bn_friends_auth_reject, store);
-	}
-	
+    Bnet__Protocol__EntityId entity = BNET__PROTOCOL__ENTITY_ID__INIT;
+    if (!friend->has_account || !friend->battle_tag || !*friend->battle_tag) return;
+    entity.high = G_GUINT64_CONSTANT(0x0100000000000000);
+    entity.low = friend->account;
+    bn_add_buddy_internal(bna, &entity, friend->battle_tag, friend->full_name);
+    bn_presence_subscribe(bna, &entity);
+}
+
+static void
+bn_v2_friends_result(BattleNetAccount *bna, ProtobufCMessage *body, gpointer unused)
+{
+    Bnet__Social__FriendsResponse *response = (Bnet__Social__FriendsResponse *)body;
+    guint i;
+    if (!response) return;
+    for (i = 0; i < response->n_friends; i++) bn_v2_friend(bna, response->friends[i]);
+    if (response->continuation && bna->friends_pages < 100)
+        bn_v2_get_friends(bna, response->continuation);
+}
+
+static void
+bn_v2_get_friends(BattleNetAccount *bna, guint64 continuation)
+{
+    Bnet__Social__FriendOptions options = BNET__SOCIAL__FRIEND_OPTIONS__INIT;
+    Bnet__Social__FriendsRequest request = BNET__SOCIAL__FRIENDS_REQUEST__INIT;
+    options.has_include_names = TRUE;
+    options.include_names = TRUE;
+    request.options = &options;
+    request.has_continuation = continuation != 0;
+    request.continuation = continuation;
+    bna->friends_pages++;
+    bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.friends.v2.client.FriendsService"), 5,
+        (ProtobufCMessage *)&request, bn_v2_friends_result, &bnet__social__friends_response__descriptor, NULL);
+}
+
+static void
+bn_v2_friends_subscribed(BattleNetAccount *bna, ProtobufCMessage *body, gpointer unused)
+{
+    bn_v2_get_friends(bna, 0);
 }
 
 static void
 bn_friends_subscribe_to_friends(BattleNetAccount *bna)
 {
-	Bnet__Protocol__Friends__SubscribeToFriendsRequest request = BNET__PROTOCOL__FRIENDS__SUBSCRIBE_TO_FRIENDS_REQUEST__INIT;
+    Bnet__Protocol__NoData request = BNET__PROTOCOL__NO_DATA__INIT;
+    bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.friends.v2.client.FriendsService"), 1,
+        (ProtobufCMessage *)&request, bn_v2_friends_subscribed, NULL, NULL);
+}
 	
-	bn_send_request(bna, bna->friends_service_id, 1, (ProtobufCMessage *) &request, bn_friends_subscribe_result, &bnet__protocol__friends__subscribe_to_friends_response__descriptor, NULL);
+static ProtobufCMessage *
+bn_v2_friends_removed(BattleNetAccount *bna, ProtobufCMessage *body)
+{
+    Bnet__Social__FriendsRemoved *notice = (Bnet__Social__FriendsRemoved *)body;
+    guint i;
+    for (i = 0; i < notice->n_friends; i++) {
+        Bnet__Protocol__EntityId entity = BNET__PROTOCOL__ENTITY_ID__INIT;
+        const gchar *tag;
+        entity.high = G_GUINT64_CONSTANT(0x0100000000000000);
+        entity.low = notice->friends[i]->account;
+        tag = g_hash_table_lookup(bna->entity_id_to_battle_tag, &entity);
+        if (tag) purple_protocol_got_user_status(bna->account, tag, "offline", NULL);
+        g_hash_table_remove(bna->online_games, &entity);
+    }
+    return NULL;
+}
+
+static ProtobufCMessage *
+bn_v2_friends_added(BattleNetAccount *bna, ProtobufCMessage *body)
+{
+    Bnet__Social__FriendsNotification *notice = (Bnet__Social__FriendsNotification *)body;
+    guint i;
+    for (i = 0; i < notice->n_friends; i++) bn_v2_friend(bna, notice->friends[i]);
+    return NULL;
 }
 
 static void
-bn_channel_subscribe_to_channels(BattleNetAccount *bna)
+bn_v2_whispers_subscribed(BattleNetAccount *bna, ProtobufCMessage *body, gpointer unused)
 {
-	Bnet__Protocol__ChannelInvitation__SubscribeRequest request = BNET__PROTOCOL__CHANNEL_INVITATION__SUBSCRIBE_REQUEST__INIT;
-	
-	bn_send_request(bna, bna->channel_invitation_service_id, 1, (ProtobufCMessage *) &request, NULL, NULL, NULL);
+    bna->whispers_ready = TRUE;
+    purple_connection_set_state(bna->pc, PURPLE_CONNECTION_CONNECTED);
 }
 
-static void bn_set_status(PurpleAccount *account, PurpleStatus *status);
-
-static void
-bn_auth_on_select_game_account(BattleNetAccount *bna, ProtobufCMessage *body, gpointer user_data)
+static ProtobufCMessage *
+bn_v2_session_created(BattleNetAccount *bna, ProtobufCMessage *body)
 {
-	bn_friends_subscribe_to_friends(bna);
-	bn_channel_subscribe_to_channels(bna);
-	
-	purple_connection_set_state(bna->pc, PURPLE_CONNECTION_CONNECTED);
-	
-	bn_set_status(bna->account, purple_account_get_active_status(bna->account));
+    Bnet__Protocol__NoData request = BNET__PROTOCOL__NO_DATA__INIT;
+    bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.whisper.v2.client.WhisperService"), 1,
+        (ProtobufCMessage *)&request, bn_v2_whispers_subscribed, NULL, NULL);
+    return NULL;
 }
 
-static void
-bn_auth_select_game_account_DEPRECATED(BattleNetAccount *bna, Bnet__Protocol__EntityId *entity)
+static ProtobufCMessage *
+bn_v2_session_ended(BattleNetAccount *bna, ProtobufCMessage *body)
 {
-	bn_send_request(bna, bna->auth_service_id, 4, (ProtobufCMessage *) entity, bn_auth_on_select_game_account, NULL, NULL);
+    bna->whispers_ready = FALSE;
+    purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_NETWORK_ERROR, _("Battle.net session ended"));
+    return NULL;
+}
+
+static ProtobufCMessage *
+bn_v2_whisper(BattleNetAccount *bna, ProtobufCMessage *body)
+{
+    Bnet__Social__WhisperNotification *notice = (Bnet__Social__WhisperNotification *)body;
+    Bnet__Social__Whisper *whisper = notice->whisper;
+    Bnet__Protocol__EntityId entity = BNET__PROTOCOL__ENTITY_ID__INIT;
+    const gchar *tag;
+    gchar *escaped;
+    if (!whisper || !whisper->has_sender || !whisper->text) return NULL;
+    /* Own echoes are already displayed by libpurple. */
+    if (bna->account_entity && whisper->sender == bna->account_entity->low) return NULL;
+    entity.high = G_GUINT64_CONSTANT(0x0100000000000000);
+    entity.low = whisper->sender;
+    if (notice->battle_tag && *notice->battle_tag)
+        bn_add_buddy_internal(bna, &entity, notice->battle_tag, NULL);
+    tag = g_hash_table_lookup(bna->entity_id_to_battle_tag, &entity);
+    if (!tag) return NULL;
+    escaped = purple_markup_escape_text(whisper->text, -1);
+    purple_serv_got_im(bna->pc, tag, escaped, PURPLE_MESSAGE_RECV,
+        whisper->id ? (time_t)(whisper->id->epoch / 1000000) : time(NULL));
+    g_free(escaped);
+    return NULL;
+}
+
+static ProtobufCMessage *
+bn_v2_typing(BattleNetAccount *bna, ProtobufCMessage *body)
+{
+    Bnet__Social__TypingNotification *notice = (Bnet__Social__TypingNotification *)body;
+    Bnet__Protocol__EntityId entity = BNET__PROTOCOL__ENTITY_ID__INIT;
+    const gchar *tag;
+    entity.high = G_GUINT64_CONSTANT(0x0100000000000000);
+    entity.low = notice->peer;
+    tag = g_hash_table_lookup(bna->entity_id_to_battle_tag, &entity);
+    if (tag) purple_serv_got_typing(bna->pc, tag, 7, notice->indicator == 0 ? PURPLE_IM_TYPING : PURPLE_IM_NOT_TYPING);
+    return NULL;
+}
+
+static ProtobufCMessage *
+bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
+{
+    Bnet__Social__PresenceNotification *notice = (Bnet__Social__PresenceNotification *)body;
+    guint i, j;
+    for (i = 0; i < notice->n_state; i++) {
+        Bnet__Social__PresenceState *state = notice->state[i];
+        const gchar *tag;
+        PurpleBuddy *buddy;
+        GHashTable *games;
+        if (!state->entity_id || state->entity_id->high >> 56 != 1) continue;
+        tag = g_hash_table_lookup(bna->entity_id_to_battle_tag, state->entity_id);
+        if (!tag) continue;
+        buddy = purple_blist_find_buddy(bna->account, tag);
+        if (!buddy) continue;
+        games = g_hash_table_lookup(bna->online_games, state->entity_id);
+        if (!games) {
+            games = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+            g_hash_table_insert(bna->online_games, bn_copy_entity_id(state->entity_id), games);
+            purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-away", FALSE);
+            purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", FALSE);
+        }
+        for (j = 0; j < state->n_field_operation; j++) {
+            Bnet__Social__PresenceOperation *op = state->field_operation[j];
+            Bnet__Protocol__Presence__FieldKey *key = op->field->key;
+            Bnet__Protocol__Attribute__Variant *value = op->field->value;
+            gboolean clear = op->operation == BNET__PROTOCOL__PRESENCE__FIELD_OPERATION__OPERATION_TYPE__CLEAR;
+            if (key->program != 0x424e || key->group != 1) continue;
+            if (!clear && value == NULL) continue;
+            if (key->field == 3) {
+                if (clear) g_hash_table_remove(games, &key->index);
+                else if (value->entityid_value) {
+                    guint64 *index = g_new(guint64, 1);
+                    *index = key->index;
+                    g_hash_table_replace(games, index, GINT_TO_POINTER(1));
+                }
+            } else if (key->field == 7) {
+                purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-away", !clear && value->bool_value);
+            } else if (key->field == 11) {
+                purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", !clear && value->bool_value);
+            }
+        }
+        if (g_hash_table_size(games) && purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-busy"))
+            purple_protocol_got_user_status(bna->account, tag, "busy", NULL);
+        else
+            purple_protocol_got_user_status_deactive(bna->account, tag, "busy");
+        if (g_hash_table_size(games) && purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-away"))
+            purple_protocol_got_user_status(bna->account, tag, "away", NULL);
+        else
+            purple_protocol_got_user_status_deactive(bna->account, tag, "away");
+        purple_protocol_got_user_status(bna->account, tag,
+            g_hash_table_size(games) ? "online" : "offline", NULL);
+    }
+    return NULL;
 }
 
 ProtobufCMessage *
@@ -823,21 +840,29 @@ bn_authentication_logon_result(BattleNetAccount *bna, ProtobufCMessage *request_
 	purple_debug_info("battlenet", "Battle tag is %s\n", request->battle_tag);
 	bna->account_entity = bn_copy_entity_id(request->account);
 	
-	bn_presence_subscribe(bna, request->account);
-	for (i = 0; i < request->n_game_account; i++) {
-		bn_presence_subscribe(bna, request->game_account[i]);
-		if (i == 0) {
-			bn_auth_select_game_account_DEPRECATED(bna, request->game_account[i]);
-		}
-	}
-	
-	if (request->n_game_account == 0) {
-		bn_friends_subscribe_to_friends(bna);
-		// dont do this, it errors
-		//bn_channel_subscribe_to_channels(bna);
-		
-		purple_connection_set_state(bna->pc, PURPLE_CONNECTION_CONNECTED);
-	}
+    if (request->error_code) {
+        purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_AUTHENTICATION_FAILED, _("Battle.net login refused"));
+        return NULL;
+    }
+    bn_presence_subscribe(bna, request->account);
+    bn_friends_subscribe_to_friends(bna);
+    for (i = 0; i < request->n_game_account; i++) {
+        Bnet__Protocol__EntityId *entity = request->game_account[i];
+        if ((guint32)entity->high == 0x00417070) {
+            Bnet__Social__GameAccount game = BNET__SOCIAL__GAME_ACCOUNT__INIT;
+            Bnet__Social__CreateSession session = BNET__SOCIAL__CREATE_SESSION__INIT;
+            game.has_id = game.has_program = game.has_region = TRUE;
+            game.id = entity->low;
+            game.program = 0x00417070;
+            game.region = (entity->high >> 32) & 0xff;
+            session.game_account = &game;
+            bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.session.v2.client.SessionService"), 1,
+                (ProtobufCMessage *)&session, NULL, NULL, NULL);
+            return NULL;
+        }
+    }
+    purple_connection_error(bna->pc, PURPLE_CONNECTION_ERROR_AUTHENTICATION_IMPOSSIBLE,
+        _("Battle.net did not provide a launcher game account for chat"));
 	
 	return NULL;
 }
@@ -851,6 +876,7 @@ bn_webcred_input_cb(gpointer user_data, const gchar *auth_code)
 	gchar *modified_auth_code = NULL;
 	const gchar *tmp;
 	
+	if (auth_code == NULL || *auth_code == '\0') return;
 	if ((tmp = strstr(auth_code, "ST="))) {
 		auth_code = tmp + 3;
 	}
@@ -886,14 +912,14 @@ bn_auth_verify_web_credentials(BattleNetAccount *bna, const gchar *auth_url)
 	const gchar *web_credentials = purple_account_get_string(bna->account, "web_credentials", NULL);
 	
 	bna->login_attempt++;
-	if (bna->login_attempt == 3) {
+	if (bna->login_attempt > 1 && auth_url != NULL) {
 		web_credentials = NULL;
 		purple_account_set_string(bna->account, "web_credentials", NULL);
 	}
 	
 	if (web_credentials == NULL && auth_url != NULL) {
 		// Lets play with the auth_url a bit to make it slightly easier to use
-		gchar *modified_auth_url = g_strconcat(auth_url, "&ref=http://localhost:3466/", NULL);
+		gchar *modified_auth_url = g_strconcat(auth_url, strchr(auth_url, '?') ? "&" : "?", "ref=http://localhost:3466/", NULL);
 		const gchar *placeholder = "US-...";
 		const gchar *connect_server = purple_account_get_string(bna->account, "connect_server", "us.actual.battle.net");
 		
@@ -1729,46 +1755,25 @@ bn_resources_lookup_resource(BattleNetAccount *bna, const gchar *program_id, con
 static void
 bn_notification_send_whisper(BattleNetAccount *bna, const Bnet__Protocol__EntityId *target_id, const gchar *message)
 {
-	Bnet__Protocol__Notification__Notification notification = BNET__PROTOCOL__NOTIFICATION__NOTIFICATION__INIT;
-	Bnet__Protocol__Attribute__Variant value = BNET__PROTOCOL__ATTRIBUTE__VARIANT__INIT;
-	Bnet__Protocol__Attribute__Attribute attribute = BNET__PROTOCOL__ATTRIBUTE__ATTRIBUTE__INIT;
-	
-	notification.target_id = (Bnet__Protocol__EntityId *) target_id;
-	notification.type = "WHISPER";
-	
-	value.string_value = (gchar *) message;
-	attribute.name = "whisper";
-	attribute.value = &value;
-	notification.n_attribute = 1;
-	notification.attribute = g_new0(Bnet__Protocol__Attribute__Attribute *, 1);
-	notification.attribute[0] = &attribute;
-	
-	bn_send_request(bna, bna->notify_service_id, 1, (ProtobufCMessage *) &notification, NULL, NULL, NULL);
-	
-	g_free(notification.attribute);
+    Bnet__Social__SendOptions options = BNET__SOCIAL__SEND_OPTIONS__INIT;
+    Bnet__Social__SendWhisper request = BNET__SOCIAL__SEND_WHISPER__INIT;
+    options.text = (gchar *)message;
+    request.has_peer = TRUE;
+    request.peer = target_id->low;
+    request.options = &options;
+    bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.whisper.v2.client.WhisperService"), 4,
+        (ProtobufCMessage *)&request, NULL, NULL, NULL);
 }
 
 static void
 bn_notification_send_typing(BattleNetAccount *bna, const Bnet__Protocol__EntityId *target_id, gboolean is_typing)
 {
-	Bnet__Protocol__Notification__Notification notification = BNET__PROTOCOL__NOTIFICATION__NOTIFICATION__INIT;
-	Bnet__Protocol__Attribute__Variant value = BNET__PROTOCOL__ATTRIBUTE__VARIANT__INIT;
-	Bnet__Protocol__Attribute__Attribute attribute = BNET__PROTOCOL__ATTRIBUTE__ATTRIBUTE__INIT;
-	
-	notification.target_id = (Bnet__Protocol__EntityId *) target_id;
-	notification.type = "TYPING";
-	
-	value.has_bool_value = TRUE;
-	value.bool_value = is_typing;
-	attribute.name = "on";
-	attribute.value = &value;
-	notification.n_attribute = 1;
-	notification.attribute = g_new0(Bnet__Protocol__Attribute__Attribute *, 1);
-	notification.attribute[0] = &attribute;
-	
-	bn_send_request(bna, bna->notify_service_id, 1, (ProtobufCMessage *) &notification, NULL, NULL, NULL);
-	
-	g_free(notification.attribute);
+    Bnet__Social__Typing request = BNET__SOCIAL__TYPING__INIT;
+    request.has_peer = request.has_indicator = TRUE;
+    request.peer = target_id->low;
+    request.indicator = is_typing ? 0 : 1;
+    bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.whisper.v2.client.WhisperService"), 7,
+        (ProtobufCMessage *)&request, NULL, NULL, NULL);
 }
 
 ProtobufCMessage *
@@ -1808,29 +1813,18 @@ bn_notification_on_notification_received(BattleNetAccount *bna, ProtobufCMessage
 static void
 bn_friends_send_friend_invite(BattleNetAccount *bna, const gchar *who, const gchar *message)
 {
-	Bnet__Protocol__Invitation__SendInvitationRequest request = BNET__PROTOCOL__INVITATION__SEND_INVITATION_REQUEST__INIT;
-	Bnet__Protocol__Invitation__InvitationParams params = BNET__PROTOCOL__INVITATION__INVITATION_PARAMS__INIT;
-	Bnet__Protocol__Friends__FriendInvitationParams friend_params = BNET__PROTOCOL__FRIENDS__FRIEND_INVITATION_PARAMS__INIT;
-	Bnet__Protocol__EntityId entity_id = BNET__PROTOCOL__ENTITY_ID__INIT;
-	guint32 role;
-	
-	request.target_id = &entity_id;
-	
-	if (strchr(who, '@') != NULL) {
-		friend_params.target_email = (gchar *) who;
-		role = 2;
-	} else {
-		friend_params.target_battle_tag = (gchar *) who;
-		role = 1;
-	}
-	friend_params.n_role = 1;
-	friend_params.role = &role;
-	
-	params.friend_params = &friend_params;
-	params.invitation_message = (gchar *) message;
-	request.params = &params;
-	
-	bn_send_request(bna, bna->friends_service_id, 2, (ProtobufCMessage *) &request, NULL, NULL, NULL);
+    Bnet__Social__FriendTarget target = BNET__SOCIAL__FRIEND_TARGET__INIT;
+    Bnet__Social__InvitationOptions options = BNET__SOCIAL__INVITATION_OPTIONS__INIT;
+    Bnet__Social__SendInvitation request = BNET__SOCIAL__SEND_INVITATION__INIT;
+    /* Request BattleTag friendship, including when looking up by email. */
+    if (strchr(who, '@')) target.email = (gchar *)who;
+    else target.battle_tag = (gchar *)who;
+    options.has_level = TRUE;
+    options.level = 1;
+    request.target = &target;
+    request.options = &options;
+    bn_send_request(bna, bn_fnv1a_32_hash("bnet.protocol.friends.v2.client.FriendsService"), 8,
+        (ProtobufCMessage *)&request, NULL, NULL, NULL);
 }
 
 static void
@@ -1958,8 +1952,8 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
 	const Bnet__Protocol__EntityId *entity_id = bn_get_buddy_entity_id(bna, who);
 	gchar *stripped;
 	
-	if (entity_id == NULL) {
-		//TODO find entity if we haven't received it yet
+	if (entity_id == NULL || !bna->whispers_ready) {
+		// Wait until the server has accepted the whisper subscription.
 		return -1;
 	}
 	
@@ -1979,8 +1973,8 @@ bn_send_typing(PurpleConnection *pc, const gchar *who, PurpleIMTypingState state
 	BattleNetAccount *bna = purple_connection_get_protocol_data(pc);
 	const Bnet__Protocol__EntityId *entity_id = bn_get_buddy_entity_id(bna, who);
 	
-	if (entity_id == NULL) {
-		//TODO find entity if we haven't received it yet
+	if (entity_id == NULL || !bna->whispers_ready) {
+		// Wait until the server has accepted the whisper subscription.
 		return 0;
 	}
 	
@@ -2058,6 +2052,7 @@ bn_login(PurpleAccount *account)
 	bna->entity_id_to_battle_tag = g_hash_table_new_full(bn_entity_id_hash, bn_entity_id_equal, g_free, g_free);
 	bna->battle_tag_to_entity_id = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	
+	bna->online_games = g_hash_table_new_full(bn_entity_id_hash, bn_entity_id_equal, g_free, (GDestroyNotify)g_hash_table_unref);
 	bna->resource_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify) g_hash_table_unref);
 	
 	// Imported services
@@ -2095,7 +2090,9 @@ bn_login(PurpleAccount *account)
 	service = bn_create_service(bna, "bnet.protocol.account.AccountNotify");
 	bna->services_to_export = g_list_append(bna->services_to_export, service);
 	
-	service = bn_create_service(bna, "bnet.protocol.account.PresenceNotify");
+	service = bn_create_service(bna, "bnet.protocol.presence.v1.PresenceListener");
+    bn_service_add_method(service, 1, bnet__social__presence_notification__descriptor, bn_v2_presence);
+    bn_service_add_method(service, 2, bnet__social__presence_notification__descriptor, bn_v2_presence);
 	bna->services_to_export = g_list_append(bna->services_to_export, service);
 	
 	service = bn_create_service(bna, "bnet.protocol.friends.FriendsNotify");
@@ -2119,6 +2116,19 @@ bn_login(PurpleAccount *account)
 	service = bn_create_service(bna, "bnet.protocol.notification.NotificationListener");
 	bn_service_add_method(service, 1, bnet__protocol__notification__notification__descriptor, bn_notification_on_notification_received);
 	bna->services_to_export = g_list_append(bna->services_to_export, service);
+    service = bn_create_service(bna, "bnet.protocol.friends.v2.client.FriendsListener");
+    bn_service_add_method(service, 1, bnet__social__friends_notification__descriptor, bn_v2_friends_added);
+    bn_service_add_method(service, 2, bnet__social__friends_removed__descriptor, bn_v2_friends_removed);
+    bna->services_to_export = g_list_append(bna->services_to_export, service);
+    service = bn_create_service(bna, "bnet.protocol.session.v2.client.SessionListener");
+    bn_service_add_method(service, 1, bnet__protocol__no_data__descriptor, bn_v2_session_created);
+    bn_service_add_method(service, 2, bnet__social__session_ended__descriptor, bn_v2_session_ended);
+    bna->services_to_export = g_list_append(bna->services_to_export, service);
+    service = bn_create_service(bna, "bnet.protocol.whisper.v2.client.WhisperListener");
+    bn_service_add_method(service, 1, bnet__social__whisper_notification__descriptor, bn_v2_whisper);
+    bn_service_add_method(service, 6, bnet__social__typing_notification__descriptor, bn_v2_typing);
+    bna->services_to_export = g_list_append(bna->services_to_export, service);
+
 	
 	
 	
@@ -2143,7 +2153,11 @@ bn_close(PurpleConnection *pc)
 	
 	g_return_if_fail(bna != NULL);
 	
-	if (bna->socket != NULL) purple_ssl_close(bna->socket);
+	if (bna->keep_alive) purple_timeout_remove(bna->keep_alive);
+    bn_websocket_free(bna->socket);
+    purple_request_close_with_handle(pc);
+    g_list_free(bna->services_to_import);
+    g_list_free(bna->services_to_export);
 	
 	g_hash_table_remove_all(bna->entity_id_to_battle_tag);
 	g_hash_table_unref(bna->entity_id_to_battle_tag);
@@ -2160,10 +2174,11 @@ bn_close(PurpleConnection *pc)
 	g_hash_table_remove_all(bna->imported_services);
 	g_hash_table_unref(bna->imported_services);
 	
-	g_free(bna->frame_header); bna->frame_header = NULL;
-	g_free(bna->frame_body); bna->frame_body = NULL;
+	bna->frame_body = NULL;
 	
 	g_free(bna->account_entity);
+    g_hash_table_unref(bna->online_games);
+    g_hash_table_unref(bna->resource_table);
 	
 	g_free(bna);
 }

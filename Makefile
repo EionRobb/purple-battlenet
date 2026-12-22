@@ -71,21 +71,27 @@ else
 endif
 
 WIN32_CFLAGS = -I$(WIN32_DEV_TOP)/glib-2.28.8/include -I$(WIN32_DEV_TOP)/glib-2.28.8/include/glib-2.0 -I$(WIN32_DEV_TOP)/glib-2.28.8/lib/glib-2.0/include -I$(WIN32_DEV_TOP)/protobuf-c-Release-2.6/include -DENABLE_NLS -DBATTLENET_PLUGIN_VERSION='"$(PLUGIN_VERSION)"' -Wall -Wextra -Werror -Wno-deprecated-declarations -Wno-unused-parameter -fno-strict-aliasing -Wformat -I.
-WIN32_LDFLAGS = -L$(WIN32_DEV_TOP)/glib-2.28.8/lib -L$(PROTOBUF_C_DIR)/bin -lpurple -lintl -lglib-2.0 -lgobject-2.0 -g -ggdb -static-libgcc -lz -lprotobuf-c-1
+WIN32_LDFLAGS = -L$(WIN32_DEV_TOP)/glib-2.28.8/lib -L$(PROTOBUF_C_DIR)/bin -lpurple -lintl -lglib-2.0 -lgobject-2.0 -g -ggdb -static-libgcc -lz -lprotobuf-c-1 -ladvapi32
 WIN32_PIDGIN2_CFLAGS = -I$(PIDGIN_TREE_TOP)/libpurple -I$(PIDGIN_TREE_TOP) $(WIN32_CFLAGS)
 WIN32_PIDGIN3_CFLAGS = -I$(PIDGIN3_TREE_TOP)/libpurple -I$(PIDGIN3_TREE_TOP) -I$(WIN32_DEV_TOP)/gplugin-dev/gplugin $(WIN32_CFLAGS)
 WIN32_PIDGIN2_LDFLAGS = -L$(PIDGIN_TREE_TOP)/libpurple $(WIN32_LDFLAGS)
 WIN32_PIDGIN3_LDFLAGS = -L$(PIDGIN3_TREE_TOP)/libpurple -L$(WIN32_DEV_TOP)/gplugin-dev/gplugin $(WIN32_LDFLAGS) -lgplugin
 
-C_FILES := 
+C_FILES := bnet-websocket.c
 PURPLE_COMPAT_FILES := 
 PURPLE_C_FILES := libbattlenet.c $(C_FILES)
 BATTLENET_PROTOS := bnet/*.pb-c.c
 
 
-.PHONY:	all install FAILNOPURPLE clean install-icons
+.PHONY:	all install FAILNOPURPLE clean install-icons check
 
 all: $(BATTLENET_TARGET)
+
+check: $(BATTLENET_PROTOS)
+	$(CC) $(CFLAGS) -I. -o tests/wire tests/wire.c bnet/*.pb-c.c $(PROTOBUF_OPTS)
+	./tests/wire
+	$(CC) $(CFLAGS) -I. -o tests/websocket tests/websocket.c $(shell $(PKG_CONFIG) purple glib-2.0 --cflags) $(shell $(PKG_CONFIG) glib-2.0 --libs)
+	./tests/websocket
 
 $(BATTLENET_PROTOS): bnet/*.proto
 	$(PROTOC_C) --c_out=. bnet/*.proto
