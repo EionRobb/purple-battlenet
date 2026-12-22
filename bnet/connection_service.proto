@@ -6,6 +6,7 @@ import "bnet/rpc.proto";
 message ConnectRequest {
 	optional ProcessId client_id = 1;
 	optional BindRequest bind_request = 2;
+	optional bool use_bindless_rpc = 3;
 }
 
 message ConnectionMeteringContentHandles {

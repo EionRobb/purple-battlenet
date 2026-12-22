@@ -37,4 +37,5 @@ message Header {
 	optional uint32 status = 6 [default = 0];
 	repeated ErrorInfo error = 7;
 	optional uint64 timeout = 8;
+	optional fixed32 service_hash = 11;
 }

@@ -1,0 +1,10 @@
+*.pb-c.c
+*.pb-c.h
+*.dll
+*.so
+*.exe
+*.o
+tests/wire
+tests/websocket
+pidgin-live-test/
+pidgin-test.*.log
