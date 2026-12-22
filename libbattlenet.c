@@ -775,7 +775,7 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
     Bnet__Social__PresenceNotification *notice = (Bnet__Social__PresenceNotification *)body;
     guint i, j;
     for (i = 0; i < notice->n_state; i++) {
-        Bnet__Protocol__Presence__ChannelState *state = notice->state[i];
+        Bnet__Social__PresenceState *state = notice->state[i];
         const gchar *tag;
         PurpleBuddy *buddy;
         GHashTable *games;
@@ -792,11 +792,12 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
             purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", FALSE);
         }
         for (j = 0; j < state->n_field_operation; j++) {
-            Bnet__Protocol__Presence__FieldOperation *op = state->field_operation[j];
+            Bnet__Social__PresenceOperation *op = state->field_operation[j];
             Bnet__Protocol__Presence__FieldKey *key = op->field->key;
             Bnet__Protocol__Attribute__Variant *value = op->field->value;
             gboolean clear = op->operation == BNET__PROTOCOL__PRESENCE__FIELD_OPERATION__OPERATION_TYPE__CLEAR;
             if (key->program != 0x424e || key->group != 1) continue;
+            if (!clear && value == NULL) continue;
             if (key->field == 3) {
                 if (clear) g_hash_table_remove(games, &key->index);
                 else if (value->entityid_value) {
@@ -810,10 +811,16 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
                 purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", !clear && value->bool_value);
             }
         }
+        if (g_hash_table_size(games) && purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-busy"))
+            purple_protocol_got_user_status(bna->account, tag, "busy", NULL);
+        else
+            purple_protocol_got_user_status_deactive(bna->account, tag, "busy");
+        if (g_hash_table_size(games) && purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-away"))
+            purple_protocol_got_user_status(bna->account, tag, "away", NULL);
+        else
+            purple_protocol_got_user_status_deactive(bna->account, tag, "away");
         purple_protocol_got_user_status(bna->account, tag,
-            !g_hash_table_size(games) ? "offline" :
-            purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-busy") ? "busy" :
-            purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-away") ? "away" : "online", NULL);
+            g_hash_table_size(games) ? "online" : "offline", NULL);
     }
     return NULL;
 }

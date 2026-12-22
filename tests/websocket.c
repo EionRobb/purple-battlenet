@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#undef NDEBUG /* Fixture checks must run even with release CFLAGS. */
 /* Exercise the transport with a scripted TLS stream and event loop. */
 #include <assert.h>
 #include "../bnet-websocket.c"
