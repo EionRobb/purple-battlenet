@@ -1,0 +1,97 @@
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EionRobb/libpurple-build-actions/setup-linux@c512ec8f4e1cc70bb9cd39d8b2f52fa9fc676dca
+      - name: Install plugin dependencies
+        run: sudo apt-get install -y libprotobuf-c-dev protobuf-c-compiler
+      - name: Build
+        run: |
+          make libbattlenet.so
+          make check
+      - name: Package
+        run: |
+          mkdir -p dist/linux
+          cp libbattlenet.so README.md battlenet16.png battlenet22.png battlenet48.png dist/linux/
+          tar -czf purple-battlenet-linux-x86_64.tar.gz -C dist/linux .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: purple-battlenet-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EionRobb/libpurple-build-actions/setup-win32@c512ec8f4e1cc70bb9cd39d8b2f52fa9fc676dca
+        with:
+          pidgin-version: '2.14.1'
+      - name: Install protobuf compiler
+        run: sudo apt-get install -y protobuf-c-compiler
+      - name: Build static Windows protobuf-c runtime
+        run: |
+          curl -fL --retry 3 https://github.com/protobuf-c/protobuf-c/releases/download/v1.5.0/protobuf-c-1.5.0.tar.gz -o protobuf-c.tar.gz
+          echo '7b404c63361ed35b3667aec75cc37b54298d56dd2bcf369de3373212cc06fd98  protobuf-c.tar.gz' | sha256sum -c -
+          tar -xzf protobuf-c.tar.gz
+          cd protobuf-c-1.5.0
+          ./configure --host=i686-w64-mingw32 --prefix="$GITHUB_WORKSPACE/win32-dev/protobuf-c" --disable-protoc --enable-static --disable-shared
+          make -j2
+          make install
+      - name: Build plugin
+        run: |
+          protoc-c --c_out=. bnet/*.proto
+          make libbattlenet.dll \
+            PROTOBUF_C_DIR="$GITHUB_WORKSPACE/win32-dev/protobuf-c" \
+            WIN32_PROTOBUF_LIBS="$GITHUB_WORKSPACE/win32-dev/protobuf-c/lib/libprotobuf-c.a"
+          i686-w64-mingw32-objdump -p libbattlenet.dll > imports.txt
+          if grep -iE 'DLL Name:.*(protobuf|soup)' imports.txt; then
+            echo 'Unexpected protobuf-c or libsoup runtime dependency' >&2
+            exit 1
+          fi
+      - name: Package
+        run: |
+          mkdir -p dist/windows
+          cp libbattlenet.dll README.md battlenet16.png battlenet22.png battlenet48.png dist/windows/
+          cp protobuf-c-1.5.0/LICENSE dist/windows/protobuf-c-LICENSE
+          (cd dist/windows && zip -r ../../purple-battlenet-win32.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86
+          path: purple-battlenet-win32.zip
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd release
+          sha256sum purple-battlenet-linux-x86_64.tar.gz purple-battlenet-win32.zip > SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+            purple-battlenet-linux-x86_64.tar.gz purple-battlenet-win32.zip SHA256SUMS
