@@ -79,7 +79,7 @@ WIN32_PIDGIN3_CFLAGS = -I$(PIDGIN3_TREE_TOP)/libpurple -I$(PIDGIN3_TREE_TOP) -I$
 WIN32_PIDGIN2_LDFLAGS = -L$(PIDGIN_TREE_TOP)/libpurple $(WIN32_LDFLAGS)
 WIN32_PIDGIN3_LDFLAGS = -L$(PIDGIN3_TREE_TOP)/libpurple -L$(WIN32_DEV_TOP)/gplugin-dev/gplugin $(WIN32_LDFLAGS) -lgplugin
 
-C_FILES := bnet-websocket.c
+C_FILES := bnet-websocket.c bnet-avatars.c
 PURPLE_COMPAT_FILES := 
 PURPLE_C_FILES := libbattlenet.c $(C_FILES)
 BATTLENET_PROTOS := bnet/*.pb-c.c
@@ -94,6 +94,8 @@ check: $(BATTLENET_PROTOS)
 	./tests/wire
 	$(CC) $(CFLAGS) -I. -o tests/websocket tests/websocket.c $(shell $(PKG_CONFIG) purple glib-2.0 --cflags) $(shell $(PKG_CONFIG) glib-2.0 --libs)
 	./tests/websocket
+	$(CC) $(CFLAGS) -I. -o tests/avatars tests/avatars.c $(shell $(PKG_CONFIG) purple glib-2.0 --cflags) $(shell $(PKG_CONFIG) glib-2.0 --libs)
+	./tests/avatars
 
 $(BATTLENET_PROTOS): bnet/*.proto
 	$(PROTOC_C) --c_out=. bnet/*.proto
