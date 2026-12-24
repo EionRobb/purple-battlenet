@@ -5,6 +5,7 @@
 #include <purple.h>
 
 #include "bnet-websocket.h"
+#include "bnet-avatars.h"
 
 #if PURPLE_VERSION_CHECK(3, 0, 0)
 #include <http.h>
@@ -87,6 +88,7 @@ typedef struct {
 	guint keep_alive;
 	gboolean whispers_ready;
 	guint friends_pages;
+    BnAvatars *avatars;
 	GHashTable *online_games;
 	guint login_attempt;
 	
@@ -807,6 +809,10 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
                 }
             } else if (key->field == 7) {
                 purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-away", !clear && value->bool_value);
+            } else if (key->field == 13) {
+                guint64 id = clear ? 0 : value->has_uint_value ? value->uint_value :
+                    value->has_int_value && value->int_value > 0 ? (guint64)value->int_value : 0;
+                if (id <= G_MAXUINT32) bn_avatars_update(bna->avatars, tag, (guint32)id);
             } else if (key->field == 11) {
                 purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", !clear && value->bool_value);
             }
@@ -2043,6 +2049,7 @@ bn_login(PurpleAccount *account)
 	bna = g_new0(BattleNetAccount, 1);
 	purple_connection_set_protocol_data(pc, bna);
 	bna->account = account;
+    bna->avatars = bn_avatars_new(account);
 	bna->pc = pc;
 	
 	bna->token_callbacks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) bn_free_callback_method);
@@ -2155,6 +2162,7 @@ bn_close(PurpleConnection *pc)
 	
 	if (bna->keep_alive) purple_timeout_remove(bna->keep_alive);
     bn_websocket_free(bna->socket);
+    bn_avatars_free(bna->avatars);
     purple_request_close_with_handle(pc);
     g_list_free(bna->services_to_import);
     g_list_free(bna->services_to_export);

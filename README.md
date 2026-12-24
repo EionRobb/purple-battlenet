@@ -7,6 +7,10 @@ as a protocol reference. It adds TLS WebSockets (`v1.rpc.battle.net`), bindless
 RPC, the v2 friends list, launcher sessions, whispers and typing events,
 and basic online/away/busy presence. Login must provide a launcher game account.
 
+Buddy avatars load automatically from the account's avatar presence field and
+Blizzard's public CDN manifest. Images are cached by libpurple; changing or
+clearing an avatar updates the buddy icon. No additional library is needed.
+
 Live login and whispers have been confirmed working by the maintainer on
 Windows Pidgin. The DLL also builds with MinGW 4.7.2 and GLib 2.28.8, and
 the WebSocket fixture tests pass against that GLib runtime. Received friend invitations,
