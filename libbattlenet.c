@@ -5,6 +5,7 @@
 #include <purple.h>
 
 #include "bnet-websocket.h"
+#include "bnet-presence.h"
 
 #if PURPLE_VERSION_CHECK(3, 0, 0)
 #include <http.h>
@@ -88,6 +89,7 @@ typedef struct {
 	gboolean whispers_ready;
 	guint friends_pages;
 	GHashTable *online_games;
+    GHashTable *game_presence;
 	guint login_attempt;
 	
 	guchar *frame_body;
@@ -774,19 +776,40 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
 {
     Bnet__Social__PresenceNotification *notice = (Bnet__Social__PresenceNotification *)body;
     guint i, j;
+    GHashTableIter accounts;
+    gpointer account_entity, account_games;
     for (i = 0; i < notice->n_state; i++) {
         Bnet__Social__PresenceState *state = notice->state[i];
         const gchar *tag;
         PurpleBuddy *buddy;
         GHashTable *games;
-        if (!state->entity_id || state->entity_id->high >> 56 != 1) continue;
+        if (!state->entity_id) continue;
+        if (state->entity_id->high >> 56 == 2) {
+            BnGamePresence *game = g_hash_table_lookup(bna->game_presence, state->entity_id);
+            if (!game) {
+                game = g_new0(BnGamePresence, 1);
+                g_hash_table_insert(bna->game_presence, bn_copy_entity_id(state->entity_id), game);
+            }
+            for (j = 0; j < state->n_field_operation; j++) {
+                Bnet__Social__PresenceOperation *op = state->field_operation[j];
+                Bnet__Protocol__Presence__FieldKey *key = op->field->key;
+                Bnet__Protocol__Attribute__Variant *value = op->field->value;
+                gboolean clear = op->operation == BNET__PROTOCOL__PRESENCE__FIELD_OPERATION__OPERATION_TYPE__CLEAR;
+                if (key->program != 0x424e || key->group != 2) continue;
+                if (!clear && !value) continue;
+                if (key->field == 10) game->away = !clear && value->bool_value;
+                else if (key->field == 1) game->offline = clear || !value->bool_value;
+            }
+            continue;
+        }
+        if (state->entity_id->high >> 56 != 1) continue;
         tag = g_hash_table_lookup(bna->entity_id_to_battle_tag, state->entity_id);
         if (!tag) continue;
         buddy = purple_blist_find_buddy(bna->account, tag);
         if (!buddy) continue;
         games = g_hash_table_lookup(bna->online_games, state->entity_id);
         if (!games) {
-            games = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+            games = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
             g_hash_table_insert(bna->online_games, bn_copy_entity_id(state->entity_id), games);
             purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-away", FALSE);
             purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", FALSE);
@@ -803,7 +826,12 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
                 else if (value->entityid_value) {
                     guint64 *index = g_new(guint64, 1);
                     *index = key->index;
-                    g_hash_table_replace(games, index, GINT_TO_POINTER(1));
+                    g_hash_table_replace(games, index, bn_copy_entity_id(value->entityid_value));
+                    if (!g_hash_table_lookup(bna->game_presence, value->entityid_value)) {
+                        g_hash_table_insert(bna->game_presence, bn_copy_entity_id(value->entityid_value),
+                            g_new0(BnGamePresence, 1));
+                        bn_presence_subscribe(bna, value->entityid_value);
+                    }
                 }
             } else if (key->field == 7) {
                 purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-away", !clear && value->bool_value);
@@ -811,16 +839,27 @@ bn_v2_presence(BattleNetAccount *bna, ProtobufCMessage *body)
                 purple_blist_node_set_bool(PURPLE_BLIST_NODE(buddy), "bn-busy", !clear && value->bool_value);
             }
         }
-        if (g_hash_table_size(games) && purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-busy"))
+    }
+    /* Game-account deltas affect their owning buddy even when the account
+     * fields have not changed. Render after applying the whole notification. */
+    g_hash_table_iter_init(&accounts, bna->online_games);
+    while (g_hash_table_iter_next(&accounts, &account_entity, &account_games)) {
+        const gchar *tag = g_hash_table_lookup(bna->entity_id_to_battle_tag, account_entity);
+        PurpleBuddy *buddy = tag ? purple_blist_find_buddy(bna->account, tag) : NULL;
+        const gchar *status;
+        if (!buddy) continue;
+        status = bn_presence_status(account_games, bna->game_presence,
+            purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-away"),
+            purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-busy"));
+        /* Keep independent flags consistent, and use an exclusive primary
+         * status so Pidgin's buddy-list icon reflects away/busy too. */
+        if (!strcmp(status, "busy-set"))
             purple_protocol_got_user_status(bna->account, tag, "busy", NULL);
-        else
-            purple_protocol_got_user_status_deactive(bna->account, tag, "busy");
-        if (g_hash_table_size(games) && purple_blist_node_get_bool(PURPLE_BLIST_NODE(buddy), "bn-away"))
+        else purple_protocol_got_user_status_deactive(bna->account, tag, "busy");
+        if (!strcmp(status, "away-set"))
             purple_protocol_got_user_status(bna->account, tag, "away", NULL);
-        else
-            purple_protocol_got_user_status_deactive(bna->account, tag, "away");
-        purple_protocol_got_user_status(bna->account, tag,
-            g_hash_table_size(games) ? "online" : "offline", NULL);
+        else purple_protocol_got_user_status_deactive(bna->account, tag, "away");
+        purple_protocol_got_user_status(bna->account, tag, status, NULL);
     }
     return NULL;
 }
@@ -2052,7 +2091,8 @@ bn_login(PurpleAccount *account)
 	bna->entity_id_to_battle_tag = g_hash_table_new_full(bn_entity_id_hash, bn_entity_id_equal, g_free, g_free);
 	bna->battle_tag_to_entity_id = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	
-	bna->online_games = g_hash_table_new_full(bn_entity_id_hash, bn_entity_id_equal, g_free, (GDestroyNotify)g_hash_table_unref);
+	bna->game_presence = g_hash_table_new_full(bn_entity_id_hash, bn_entity_id_equal, g_free, g_free);
+    bna->online_games = g_hash_table_new_full(bn_entity_id_hash, bn_entity_id_equal, g_free, (GDestroyNotify)g_hash_table_unref);
 	bna->resource_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify) g_hash_table_unref);
 	
 	// Imported services
@@ -2178,6 +2218,7 @@ bn_close(PurpleConnection *pc)
 	
 	g_free(bna->account_entity);
     g_hash_table_unref(bna->online_games);
+    g_hash_table_unref(bna->game_presence);
     g_hash_table_unref(bna->resource_table);
 	
 	g_free(bna);
