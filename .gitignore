@@ -8,3 +8,4 @@ tests/wire
 tests/websocket
 pidgin-live-test/
 pidgin-test.*.log
+tests/presence

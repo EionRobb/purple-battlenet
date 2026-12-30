@@ -94,6 +94,8 @@ check: $(BATTLENET_PROTOS)
 	./tests/wire
 	$(CC) $(CFLAGS) -I. -o tests/websocket tests/websocket.c $(shell $(PKG_CONFIG) purple glib-2.0 --cflags) $(shell $(PKG_CONFIG) glib-2.0 --libs)
 	./tests/websocket
+	$(CC) $(CFLAGS) -I. -o tests/presence tests/presence.c $(shell $(PKG_CONFIG) glib-2.0 --cflags --libs)
+	./tests/presence
 
 $(BATTLENET_PROTOS): bnet/*.proto
 	$(PROTOC_C) --c_out=. bnet/*.proto
